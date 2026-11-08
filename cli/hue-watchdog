@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# hue-ble-daemon stays "active" after the bulb drops the BLE link: HueBLE's
-# reconnect fails once and never retries, so every call times out until a
-# restart. Probe through the daemon; restart it only when the probe fails.
-timeout 30 "$HOME/bin/hue" >/dev/null 2>&1 && exit 0
+# Safety net: the daemon reconnects on its own now, but a hung daemon or a
+# wedged BlueZ connection still needs a restart. Probe through the daemon;
+# restart it only when the probe fails. A wedged bulb (silent, or link up
+# then le-connection-abort-by-local) needs a wall power cycle instead.
+# 60s, not less: a cold daemon connect is a 10s scan plus up to 30s of
+# connect, and killing the probe mid-connect restarts a daemon that was fine.
+timeout 60 "$HOME/bin/hue" >/dev/null 2>&1 && exit 0
 
 echo "hue unreachable, restarting hue-ble-daemon"
 systemctl --user restart hue-ble-daemon
