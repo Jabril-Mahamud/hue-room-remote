@@ -22,6 +22,7 @@ import os
 import sys
 import time
 
+import HueBLE
 from bleak import BleakScanner
 from HueBLE import HueBleLight, EffectType
 
@@ -34,6 +35,14 @@ import hue_ble
 # are treated as "no effect" rather than as an error.
 EffectType._missing_ = classmethod(lambda cls, value: cls.NONE)
 
+# HueBLE spawns a background reconnect task on every unexpected disconnect and,
+# at its default of -1, retries forever. Nothing cancels those tasks, so each
+# instance the daemon replaced kept reconnecting behind its back, fighting the
+# live one for the bulb's single connection: a disconnect every minute or two
+# and org.bluez.Error.InProgress storms. 0 turns it off (the check is
+# attempts < max, read at call time); the daemon reconnects on the next request.
+HueBLE.DEFAULT_MAX_RECONNECT_ATTEMPTS = 0
+
 CREDS_FILE = os.path.join(
     os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
     "omarchy", "settings", "hue.json",
@@ -44,13 +53,6 @@ CT_MIN, CT_MAX = 153, 500
 # Used when an effect or an effect-clearing write needs a colour temperature and
 # the bulb is in colour mode, where it reports the sentinel instead of a temp.
 DEFAULT_TEMP = 370
-# How long to let HueBLE's own reconnect finish before taking over. It
-# retries five times internally with backoff, which can run past 8s; taking
-# over before it has finished just recreates the InProgress race this wait
-# exists to avoid. Tune upward if the logs still show its reconnect task
-# failing while a takeover is in flight.
-RECONNECT_WAIT = 15.0
-RECONNECT_POLL = 0.5
 STATE_CACHE_SECONDS = 1.5
 # Colour names are resolved to CIE xy here so a scene file can say "red"
 # instead of carrying coordinates. Hand-tuned against a Hue colour lamp --
@@ -83,13 +85,11 @@ def _effect_type(name):
 class Bulb:
     """One bulb, one long-lived connection, one lock.
 
-    HueBleLight owns its own recovery: on an unexpected disconnect it starts
-    a background reconnect task of its own. Racing that with a second
-    connect (or a freshly constructed HueBleLight for the same device) is
-    what BlueZ reports as org.bluez.Error.InProgress, and once that starts
-    the bulb stays unreachable until something backs off. So this keeps a
-    single instance and waits for its recovery rather than competing with
-    it, only rebuilding if that recovery has clearly given up.
+    HueBLE's own background reconnect is switched off (see
+    DEFAULT_MAX_RECONNECT_ATTEMPTS above), so this is the only thing that
+    ever connects: it reconnects the same instance on the next request and
+    rebuilds only if that fails. Two connectors for one bulb is what BlueZ
+    reports as org.bluez.Error.InProgress.
     """
 
     def __init__(self, address):
@@ -132,16 +132,14 @@ class Bulb:
         if self.light.connected:
             return
 
-        # Its own reconnect task is most likely already in flight; let it
-        # finish rather than issuing a competing connect.
-        deadline = time.monotonic() + RECONNECT_WAIT
-        while time.monotonic() < deadline:
-            await asyncio.sleep(RECONNECT_POLL)
-            if self.light is not None and self.light.connected:
-                return
-
-        await self._drop()
-        await self._connect_once()
+        # ponytail: lazy, so the first request after a drop pays the ~5s
+        # reconnect. The panel polls, so that is rarely a click. Add a
+        # background reconnect if it is.
+        try:
+            await self.light.connect()
+        except Exception:
+            await self._drop()
+            await self._connect_once()
 
     async def _state(self, force):
         """Current state, reusing a very recent poll if there is one.
