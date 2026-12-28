@@ -6,4 +6,4 @@
 
 ## Branches
 
-Feature branch → PR into `dev` → release PR `dev` → `main`. `dev` is the GitHub default; release `dev` into `main` whenever `dev` is ahead, so `main` never goes stale.
+Feature branch → PR into `main`, the only long-lived branch.
